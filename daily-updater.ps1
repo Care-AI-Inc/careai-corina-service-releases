@@ -277,6 +277,43 @@ function Copy-CorinaTree {
     }
 }
 
+function Assert-CorinaInstalledScript {
+    param(
+        [Parameter(Mandatory)][string]$UpdateRoot,
+        [Parameter(Mandatory)][hashtable]$Asset,
+        [Parameter(Mandatory)][string[]]$AllowedThumbprints
+    )
+    $path = Join-Path $UpdateRoot $Asset.FileName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+        (Get-Item -LiteralPath $path).Length -ne [long]$Asset.Size -or
+        (Get-CorinaSha256 -Path $path) -cne ([string]$Asset.Sha256).ToUpperInvariant()) {
+        throw "Installed '$($Asset.FileName)' is missing or differs from the signed release."
+    }
+    $null = Assert-CorinaSignedFile -Path $path -AllowedThumbprints $AllowedThumbprints
+}
+
+function Repair-CorinaInstalledScript {
+    param(
+        [Parameter(Mandatory)][string]$UpdateRoot,
+        [Parameter(Mandatory)][hashtable]$Asset,
+        [Parameter(Mandatory)][string]$StagingRoot,
+        [Parameter(Mandatory)][string[]]$AllowedThumbprints
+    )
+    try {
+        Assert-CorinaInstalledScript -UpdateRoot $UpdateRoot -Asset $Asset -AllowedThumbprints $AllowedThumbprints
+        return
+    } catch {
+        Write-CorinaLog "$_ Restoring it from the signed release." WARN
+    }
+    # Replace only the script. The service does not use it, so it can keep running.
+    $staged = Join-Path $StagingRoot $Asset.FileName
+    Receive-CorinaAsset -Asset $Asset -Destination $staged -AllowedThumbprints $AllowedThumbprints -RequireAuthenticode
+    New-Item -ItemType Directory -Path $UpdateRoot -Force | Out-Null
+    Copy-Item -LiteralPath $staged -Destination (Join-Path $UpdateRoot $Asset.FileName) -Force
+    Assert-CorinaInstalledScript -UpdateRoot $UpdateRoot -Asset $Asset -AllowedThumbprints $AllowedThumbprints
+    Write-CorinaLog "Restored '$($Asset.FileName)' from the signed release." OK
+}
+
 function Test-CorinaServiceVersion {
     param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$ReleaseVersion)
     $assemblyPath = Join-Path $Directory 'careai-corina-service.dll'
@@ -690,12 +727,29 @@ try {
     $exeName = Split-Path -Leaf $servicePath
     if ([UInt64]$manifest.Sequence -eq $minimumSequence -and $installedVersionText -ceq [string]$manifest.ReleaseVersion) {
         if (Test-CorinaServiceVersion -Directory $installDir -ReleaseVersion $manifest.ReleaseVersion) {
+            # A current DLL does not prove the task or its on-disk scripts are current.
+            $updateDir = Join-Path $installDir 'Update'
+            $taskCheckFailure = $null
+            try {
+                foreach ($role in @('UpdaterScript','TaskHelperScript')) {
+                    Repair-CorinaInstalledScript -UpdateRoot $updateDir -Asset $manifest.Assets[$role] -StagingRoot $stagingRoot -AllowedThumbprints $releaseSigner
+                }
+                . (Join-Path $updateDir 'ensure-updater-task.ps1')
+                $logCallback = { param($Message, $Level = 'INFO') Write-CorinaLog $Message $Level }
+                Ensure-CorinaUpdaterTask -Instance $corinaRegistryInstance -TaskName $taskName -UpdateRoot $updateDir `
+                    -RegistryPath $regPath -StateRoot $stateRoot -PreserveDisabled -Log $logCallback
+            } catch {
+                # Report this after the midnight restart, which does not depend on the task.
+                $taskCheckFailure = $_
+                Write-CorinaLog "Updater script or task check failed: $taskCheckFailure" FAIL
+            }
             Write-CorinaLog "Already on authenticated release v$installedVersionText; service DLL version matches." OK
             # StartWhenAvailable can fire hours later, so limit routine restarts
             # to the local midnight window to avoid interrupting clinic sessions.
             if ((Get-Date).Hour -eq 0) {
                 Restart-CorinaServiceForHygiene -Name $serviceName
             }
+            if ($taskCheckFailure) { throw $taskCheckFailure }
             return
         }
         Write-CorinaLog "Recorded release v$installedVersionText does not match the service DLL; repairing the installation." WARN
@@ -763,28 +817,22 @@ try {
     } else {
         Write-CorinaLog "Deployed exe FileVersion $deployedExeVersion matches release v$($manifest.ReleaseVersion)." OK
     }
+    $updateDir = Join-Path $installDir 'Update'
     foreach ($role in @('UpdaterScript','TaskHelperScript','UninstallerScript')) {
-        $targetName = [string]$manifest.Assets[$role].FileName
-        $targetPath = Join-Path (Join-Path $installDir 'Update') $targetName
-        if ((Get-Item -LiteralPath $targetPath).Length -ne [long]$manifest.Assets[$role].Size -or
-            (Get-CorinaSha256 -Path $targetPath) -cne ([string]$manifest.Assets[$role].Sha256).ToUpperInvariant()) {
-            throw "Deployed $role failed its post-copy size/hash check."
-        }
-        $null = Assert-CorinaSignedFile -Path $targetPath -AllowedThumbprints $releaseSigner
+        Assert-CorinaInstalledScript -UpdateRoot $updateDir -Asset $manifest.Assets[$role] -AllowedThumbprints $releaseSigner
     }
     Set-CorinaServiceEnvironment -Name $serviceName -RegistryInstance $corinaRegistryInstance
     Start-CorinaServiceSafely -Name $serviceName
     Wait-CorinaServiceHealthy -Name $serviceName -FailureMessage "Service '$serviceName' failed its post-update health check."
 
-    $updateDir = Join-Path $installDir 'Update'
     . (Join-Path $updateDir 'ensure-updater-task.ps1')
     $legacyTasks = @()
     $legacyShims = @($(if ($corinaRegistryInstance) {
         "C:\Scripts\$($script:CorinaLegacyShimBaseName)-$corinaRegistryInstance.ps1"
     } else { "C:\Scripts\$($script:CorinaLegacyShimBaseName).ps1" }))
     if ($corinaRegistryInstance -and -not (Get-Service -Name $script:CorinaServiceBaseName -ErrorAction SilentlyContinue)) { $legacyTasks += $script:CorinaTaskBaseName; $legacyShims += "C:\Scripts\$($script:CorinaLegacyShimBaseName).ps1" }
-    $logCallback = { param($Message) Write-CorinaLog $Message INFO }
-    Ensure-CorinaUpdaterTask -Instance $corinaRegistryInstance -TaskName $taskName -UpdateRoot $updateDir -RegistryPath $regPath -LegacyTaskNames $legacyTasks -LegacyShimPaths $legacyShims -Log $logCallback
+    $logCallback = { param($Message, $Level = 'INFO') Write-CorinaLog $Message $Level }
+    Ensure-CorinaUpdaterTask -Instance $corinaRegistryInstance -TaskName $taskName -UpdateRoot $updateDir -RegistryPath $regPath -StateRoot $stateRoot -LegacyTaskNames $legacyTasks -LegacyShimPaths $legacyShims -Log $logCallback
 
     # Bounded rotation drops historical certificates after the next signer has
     # successfully authenticated a complete release.

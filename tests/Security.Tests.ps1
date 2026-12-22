@@ -47,11 +47,17 @@ Describe 'Corina release script static security policy' {
         }
     }
 
-    It 'contains no network-to-expression or execution-policy bypass flow' {
+    It 'rejects unsafe downloads and persistent execution policy changes' {
         $all = ($runtimeScripts | ForEach-Object { Get-Content -LiteralPath (Join-Path $repoRoot $_) -Raw }) -join "`n"
         Assert-CorinaNotMatch -Actual $all -Pattern '(?i)raw\.githubusercontent\.com'
         Assert-CorinaNotMatch -Actual $all -Pattern '(?i)Invoke-Expression'
-        Assert-CorinaNotMatch -Actual $all -Pattern '(?i)-ExecutionPolicy\s+Bypass'
+        Assert-CorinaNotMatch -Actual $all -Pattern 'Set-ExecutionPolicy|PSExecutionPolicyPreference'
+        foreach ($name in $runtimeScripts) {
+            $source = Get-Content -LiteralPath (Join-Path $repoRoot $name) -Raw
+            $overrides = [regex]::Matches($source, '(?i)(?<!\w)[-/]ExecutionPolicy\b')
+            $expected = if ($name -eq 'ensure-updater-task.ps1') { 1 } else { 0 }
+            Assert-CorinaEqual -Actual $overrides.Count -Expected $expected
+        }
         Assert-CorinaNotMatch -Actual $all -Pattern '(?i)Add-MpPreference|Unblock-File|CORINA_DISABLE_CRL'
         Assert-CorinaNotMatch -Actual $all -Pattern '(?i)api\.github\.com/.*/releases/latest'
     }
@@ -219,12 +225,8 @@ Describe 'Corina release script static security policy' {
         }
     }
 
-    It 'preflights the updater before the SYSTEM task invokes it' {
+    It 'keeps network downloads out of the SYSTEM task preflight' {
         $helper = Get-Content -LiteralPath (Join-Path $repoRoot 'ensure-updater-task.ps1') -Raw
-        Assert-CorinaMatch -Actual $helper -Pattern 'Get-AuthenticodeSignature'
-        Assert-CorinaMatch -Actual $helper -Pattern 'TrustedSignerThumbprints'
-        Assert-CorinaMatch -Actual $helper -Pattern 'CAREAIPTYLTD'
-        Assert-CorinaNotMatch -Actual $helper -Pattern 'ExecutionPolicy'
         Assert-CorinaNotMatch -Actual $helper -Pattern 'Invoke-WebRequest|Invoke-RestMethod'
     }
 
@@ -316,6 +318,204 @@ Describe 'Corina release script static security policy' {
         $legacyMutexIndex = $updater.IndexOf('Enter-CorinaUpdaterMutex -Mutex $migrationMutex')
         if ($legacyMutexIndex -lt 0 -or $legacyMigrationIndex -lt $legacyMutexIndex) {
             throw 'Legacy updater migration must acquire the shared updater mutex before running the installer.'
+        }
+    }
+}
+
+Describe 'Corina scheduled updater process' {
+    BeforeAll {
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+
+        function Invoke-CorinaTaskCheck {
+            param([string]$Instance, $Existing, [switch]$RejectChange, [string]$StateRoot, [int]$LastResult = 0, [switch]$LegacyCaller)
+            . (Join-Path $repoRoot 'ensure-updater-task.ps1')
+
+            # Keep scheduler state local to this invocation, including simulated read-back failures.
+            $capture = @{ Task = $Existing; Reads = 0; Creates = 0; Updates = 0; Messages = @() }
+            function New-ScheduledTaskAction {
+                param($Execute, $Argument)
+                [pscustomobject]@{ Execute = $Execute; Arguments = $Argument }
+            }
+            function New-ScheduledTaskPrincipal {
+                param($UserId, $RunLevel)
+                [pscustomobject]@{ UserId = $UserId; RunLevel = $RunLevel }
+            }
+            function New-ScheduledTaskSettingsSet {
+                param($MultipleInstances, $ExecutionTimeLimit, [switch]$StartWhenAvailable)
+                [pscustomobject]@{
+                    Enabled = $true; MultipleInstances = $MultipleInstances; StartWhenAvailable = [bool]$StartWhenAvailable
+                    ExecutionTimeLimit = [Xml.XmlConvert]::ToString([timespan]$ExecutionTimeLimit)
+                }
+            }
+            function New-ScheduledTaskTrigger {
+                param($At)
+                # Match the real cmdlet, which converts the requested local time to UTC.
+                $utc = ([datetime]$At).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+                [pscustomobject]@{
+                    StartBoundary = $utc; EndBoundary = $null; Enabled = $true; DaysInterval = 1
+                    ExecutionTimeLimit = $null; RandomDelay = $null; Repetition = $null
+                }
+            }
+            function Get-ScheduledTask {
+                param($TaskName, $TaskPath)
+                if ($TaskName -ne 'CorinaTest' -or $TaskPath -ne '\') { throw 'Unexpected task lookup.' }
+                $capture.Reads++
+                return $capture.Task
+            }
+            function Get-ScheduledTaskInfo { [pscustomobject]@{ LastTaskResult = $LastResult; LastRunTime = [datetime]'2026-12-01' } }
+            function Save-TestTask {
+                param($Action, $Trigger, $Principal, $Settings)
+                if ($RejectChange) { return }
+                $capture.Task = [pscustomobject]@{
+                    State = 'Ready'; Actions = @($Action); Triggers = $Trigger; Principal = $Principal; Settings = $Settings
+                }
+            }
+            function Register-ScheduledTask {
+                param($Action, $Trigger, $Principal, $Settings)
+                $capture.Creates++
+                Save-TestTask $Action $Trigger $Principal $Settings
+            }
+            function Set-ScheduledTask {
+                param($Action, $Trigger, $Principal, $Settings)
+                $capture.Updates++
+                Save-TestTask $Action $Trigger $Principal $Settings
+            }
+            $stateOptions = @{}
+            if (-not $LegacyCaller) { $stateOptions.StateRoot = $StateRoot }
+            Ensure-CorinaUpdaterTask -TaskName CorinaTest -UpdateRoot $repoRoot -RegistryPath $repoRoot -Instance $Instance `
+                @stateOptions -PreserveDisabled -Log { param($Message) $capture.Messages += $Message }
+            return $capture
+        }
+    }
+
+    It 'reads back a newly created task and leaves a healthy running task unchanged' {
+        $first = Invoke-CorinaTaskCheck
+        if ($first.Creates -ne 1 -or $first.Reads -ne 2) { throw 'Missing task was not created and verified.' }
+        $first.Task.State = 'Running'
+        $first.Task.Principal.UserId = 'S-1-5-18'
+        # Task Scheduler returns an empty repetition object for a saved trigger that does not repeat.
+        foreach ($trigger in $first.Task.Triggers) { $trigger.Repetition = [pscustomobject]@{ Interval = $null; Duration = $null } }
+        $again = Invoke-CorinaTaskCheck -Existing $first.Task
+        if ($again.Reads -ne 1 -or $again.Creates -or $again.Updates) { throw 'Rewrote a healthy task.' }
+    }
+
+    It 'saves daily triggers as local wall time so daylight saving cannot shift them' {
+        $boundaries = @((Invoke-CorinaTaskCheck).Task.Triggers | ForEach-Object { $_.StartBoundary })
+        $times = @($boundaries | ForEach-Object { $_ -replace '^\d{4}-\d{2}-\d{2}T', '' }) -join ','
+        if ($times -cne '00:00:00,07:00:00,09:00:00,11:00:00,13:00:00,15:00:00,17:00:00') { throw "Unexpected trigger times: $boundaries" }
+    }
+
+    It 'repairs stale task configuration and verifies the result' -TestCases @(
+        @{ Problem = 'old command' }
+        @{ Problem = 'wrong account' }
+        @{ Problem = 'disabled trigger' }
+        @{ Problem = 'wrong time' }
+        @{ Problem = 'UTC start time' }
+        @{ Problem = 'offset start time' }
+        @{ Problem = 'future start date' }
+        @{ Problem = 'expired trigger' }
+        @{ Problem = 'future expiry' }
+        @{ Problem = 'trigger time limit' }
+        @{ Problem = 'random delay' }
+        @{ Problem = 'repetition' }
+        @{ Problem = 'short time limit' }
+        @{ Problem = 'no catch-up' }
+        @{ Problem = 'parallel runs' }
+    ) {
+        param($Problem)
+        $task = (Invoke-CorinaTaskCheck).Task
+        switch ($Problem) {
+            'old command' { $task.Actions[0].Arguments = '-File old.ps1' }
+            'wrong account' { $task.Principal.UserId = 'Other' }
+            'disabled trigger' { $task.Triggers[0].Enabled = $false }
+            'wrong time' { $task.Triggers[0].StartBoundary = $task.Triggers[1].StartBoundary }
+            'UTC start time' { $task.Triggers[0].StartBoundary = ([datetime]$task.Triggers[0].StartBoundary).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+            'offset start time' { $task.Triggers[0].StartBoundary = ([datetime]$task.Triggers[0].StartBoundary).ToString("yyyy-MM-dd'T'HH:mm:sszzz") }
+            'future start date' { $task.Triggers[3].StartBoundary = '2099-01-01T11:00:00' }
+            'expired trigger' { $task.Triggers[3].EndBoundary = '2021-01-01T00:00:00' }
+            'future expiry' { $task.Triggers[3].EndBoundary = '2099-01-01T00:00:00' }
+            'trigger time limit' { $task.Triggers[3].ExecutionTimeLimit = 'PT1M' }
+            'random delay' { $task.Triggers[3].RandomDelay = 'PT3H' }
+            'repetition' { $task.Triggers[3].Repetition = [pscustomobject]@{ Interval = 'PT5M'; Duration = 'PT1H' } }
+            'short time limit' { $task.Settings.ExecutionTimeLimit = 'PT1M' }
+            'no catch-up' { $task.Settings.StartWhenAvailable = $false }
+            'parallel runs' { $task.Settings.MultipleInstances = 'Parallel' }
+        }
+        $result = Invoke-CorinaTaskCheck -Existing $task
+        if ($result.Updates -ne 1 -or $result.Creates -or $result.Reads -ne 2) { throw "Failed to repair $Problem." }
+    }
+
+    It 'warns about a disabled task without undoing an administrator pause on a routine check' {
+        $task = (Invoke-CorinaTaskCheck).Task
+        $task.State = 'Disabled'
+        $result = Invoke-CorinaTaskCheck -Existing $task
+        if ($result.Creates -or $result.Updates -or $result.Messages[0] -notmatch 'is disabled') { throw 'Disabled task was not respected.' }
+    }
+
+    It 'rejects a scheduler write that did not take effect' {
+        $message = ''
+        try { Invoke-CorinaTaskCheck -RejectChange }
+        catch { $message = $_.Exception.Message }
+        if ($message -notmatch 'failed verification') { throw "Unexpected read-back result: $message" }
+    }
+
+    It 'reports an earlier task failure without rewriting a correct definition' {
+        $task = (Invoke-CorinaTaskCheck).Task
+        $result = Invoke-CorinaTaskCheck -Existing $task -LastResult 1
+        if ($result.Updates -or $result.Messages[0] -notmatch '0x00000001') { throw 'Missing previous exit code.' }
+    }
+
+    It 'records an effective policy block before loading any updater code' -TestCases @(
+        @{ Legacy = $true }
+        @{ Legacy = $false }
+    ) {
+        param($Legacy)
+        $state = Join-Path $TestDrive "blocked-$Legacy"
+        $action = (Invoke-CorinaTaskCheck -StateRoot $state -LegacyCaller:$Legacy).Task.Actions[0]
+        $preflight = $action.Arguments.Split('"')[1]
+        # Run the inline check in local scope without exiting the Pester host.
+        $check = $preflight.Replace('exit 1', 'return 1').Replace('exit 0', 'return 0')
+        $check = $check.Replace('[Console]::Error.WriteLine', '[void]')
+        $result = & {
+            function Get-ExecutionPolicy { 'Restricted' }
+            function Get-ItemProperty { throw 'Unexpected registry access' }
+            & ([scriptblock]::Create($check))
+        }
+        $message = Get-Content -LiteralPath (Join-Path $state 'Logs\update.log') -Raw
+        if ($result -ne 1 -or $message -notmatch 'Restricted by Group Policy') { throw 'Policy block was not logged.' }
+    }
+
+    It 'limits the override to the task host and authenticates the updater before invocation' -TestCases @(
+        @{ Instance = '' }
+        @{ Instance = 'north-2' }
+    ) {
+        param($Instance)
+        $action = (Invoke-CorinaTaskCheck -Instance $Instance -StateRoot $TestDrive).Task.Actions[0]
+        $hostPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if ($action.Execute -ne $hostPath) { throw 'Unexpected task executable.' }
+        if ($action.Arguments -notmatch '^-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "([^"]+)"$') {
+            throw 'Expected a process-only override for the inline task preflight.'
+        }
+        $preflight = $Matches[1]
+        if (-not $preflight.Contains('Logs\update.log') -or -not $preflight.Contains('Scheduled task failed while')) {
+            throw 'Task failures would not reach the updater log.'
+        }
+        $tokens = $null
+        $errors = $null
+        [void][Management.Automation.Language.Parser]::ParseInput($preflight, [ref]$tokens, [ref]$errors)
+        if ($errors.Count) { throw "Invalid task preflight: $errors" }
+
+        $invoke = '& $scriptPath'
+        if ($Instance) { $invoke += " -Instance '$Instance'" }
+        $invokeIndex = $preflight.IndexOf('& $scriptPath')
+        if ($invokeIndex -lt 0 -or -not $preflight.Substring($invokeIndex).StartsWith("$invoke;")) {
+            throw 'The task did not forward the expected instance to the updater.'
+        }
+        $checks = $preflight.Substring(0, $invokeIndex)
+        foreach ($required in @('Get-ExecutionPolicy', 'TrustedSignerThumbprints', 'Get-AuthenticodeSignature',
+                'Updater signature is not valid', 'Updater signer thumbprint is not trusted', 'CAREAIPTYLTD',
+                'Updater publisher identity mismatch', 'Updater certificate lacks the code-signing EKU')) {
+            if (-not $checks.Contains($required)) { throw "Missing preflight check before updater execution: $required" }
         }
     }
 }
@@ -759,7 +959,38 @@ Describe 'Corina deployment copy and repair' {
             if ($name -eq 'daily-updater.ps1') {
                 $gate = $ast.Find({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text.StartsWith('if ([UInt64]$manifest.Sequence -eq $minimumSequence') }, $true)
                 if (-not $gate) { throw 'Could not locate the same-release deployment gate.' }
-                $definitions += 'function Invoke-TestUpdateGate { param($installDir, $manifest, $minimumSequence, $installedVersionText, $Hour = 12) function Write-CorinaLog {} function Get-Date { [pscustomobject]@{ Hour = $Hour } } function Restart-CorinaServiceForHygiene { param($Name) "recycle" } ' + $gate.Extent.Text + '; return "deploy" }'
+                $verify = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-CorinaInstalledScript' }, $true)
+                $definitions += $verify.Extent.Text
+                $repair = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Repair-CorinaInstalledScript' }, $true)
+                if ($repair) { $definitions += $repair.Extent.Text }
+                $definitions += @'
+function Invoke-TestUpdateGate {
+    param($installDir, $manifest, $minimumSequence, $installedVersionText, $Hour = 12, $Damage, [switch]$BadDownload, [switch]$TaskFails)
+    function Write-CorinaLog {}
+    function Get-Date { [pscustomobject]@{ Hour = $Hour } }
+    function Restart-CorinaServiceForHygiene { param($Name) 'recycle' }
+    function Assert-CorinaSignedFile { param($Path) $verified.Add((Split-Path -Leaf $Path)) }
+    $verified = New-Object 'System.Collections.Generic.List[string]'
+    $releaseSigner = @('fixture')
+    $released = @{}
+    $stagingRoot = Join-Path $installDir 'Staging'
+    New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
+    function Receive-CorinaAsset {
+        param($Asset, $Destination, $AllowedThumbprints, [switch]$RequireAuthenticode)
+        if (-not $RequireAuthenticode) { throw 'Script download skipped signature verification.' }
+        if ($BadDownload) { throw 'Download rejected.' }
+        [IO.File]::WriteAllBytes($Destination, $released[$Asset.FileName])
+    }
+    $manifest.Assets = @{}
+    foreach ($role in @('UpdaterScript','TaskHelperScript')) {
+        $file = if ($role -eq 'UpdaterScript') { 'daily-updater.ps1' } else { 'ensure-updater-task.ps1' }
+        $path = Join-Path (Join-Path $installDir 'Update') $file
+        $manifest.Assets[$role] = @{ FileName = $file; Size = (Get-Item $path).Length; Sha256 = (Get-CorinaSha256 $path) }
+        $released[$file] = [IO.File]::ReadAllBytes($path)
+        if ($Damage -eq "changed $file") { [IO.File]::WriteAllText($path, 'throw "Damaged script was loaded."') }
+        if ($Damage -eq "missing $file") { Remove-Item -LiteralPath $path }
+    }
+'@ + "`n" + $gate.Extent.Text + '; return "deploy" }'
             }
             $copyModules[$name] = New-Module -ScriptBlock ([scriptblock]::Create(($definitions -join "`n")))
         }
@@ -842,16 +1073,54 @@ Describe 'Corina deployment copy and repair' {
             $matches = & $copyModules[$ScriptName] { param($d, $v) Test-CorinaServiceVersion -Directory $d -ReleaseVersion $v } $directory $fixtureReleaseVersion
             if (-not $matches) { throw 'A matching DLL version was rejected.' }
             if ($ScriptName -eq 'daily-updater.ps1') {
+                $updateRoot = Join-Path $directory 'Update'
+                New-Item -ItemType Directory -Path $updateRoot -Force | Out-Null
+                Set-Content -LiteralPath (Join-Path $updateRoot 'daily-updater.ps1') -Value '# Fixture'
+                Set-Content -LiteralPath (Join-Path $updateRoot 'ensure-updater-task.ps1') -Value @'
+if (($verified -join ',') -ne 'daily-updater.ps1,ensure-updater-task.ps1') { throw 'Unauthenticated helper load.' }
+function Ensure-CorinaUpdaterTask { 'checked' }
+'@
                 $decision = & $copyModules[$ScriptName] { param($d, $v) Invoke-TestUpdateGate $d @{ ReleaseVersion = $v; Sequence = 5 } 5 $v } $directory $staleReleaseVersion
                 if ($decision -cne 'deploy') { throw 'The updater skipped a same-release repair.' }
                 $decision = & $copyModules[$ScriptName] { param($d, $v) Invoke-TestUpdateGate $d @{ ReleaseVersion = $v; Sequence = 4 } 4 $v } $directory $fixtureReleaseVersion
-                if ($null -ne $decision) { throw 'The updater redeployed an already matching release.' }
+                if (($decision -join ',') -cne 'checked') { throw 'A current release must check the task without redeploying.' }
                 $decision = & $copyModules[$ScriptName] { param($d, $stale, $current) Invoke-TestUpdateGate $d @{ ReleaseVersion = $stale; Sequence = 5 } 4 $current } $directory $staleReleaseVersion $fixtureReleaseVersion
                 if ($decision -cne 'deploy') { throw 'The updater skipped a newer release.' }
                 $decision = & $copyModules[$ScriptName] { param($d, $v) Invoke-TestUpdateGate $d @{ ReleaseVersion = $v; Sequence = 4 } 4 $v 0 } $directory $fixtureReleaseVersion
-                if ($decision -cne 'recycle') { throw 'A current service skipped its midnight restart.' }
+                if (($decision -join ',') -cne 'checked,recycle') { throw 'A current service must check its task before the midnight restart.' }
                 $decision = & $copyModules[$ScriptName] { param($d, $v) Invoke-TestUpdateGate $d @{ ReleaseVersion = $v; Sequence = 5 } 5 $v 0 } $directory $staleReleaseVersion
                 if ($decision -cne 'deploy') { throw 'A stale service restarted instead of repairing at midnight.' }
+            }
+        }
+
+        if ($name -eq 'daily-updater.ps1') {
+            It 'repairs scripts in place and never lets a task check block the midnight restart' -TestCases @(
+                @{ Options = @{ Hour = 12; Damage = 'changed ensure-updater-task.ps1' }; Expected = 'checked' }
+                @{ Options = @{ Hour = 12; Damage = 'missing ensure-updater-task.ps1' }; Expected = 'checked' }
+                @{ Options = @{ Hour = 0; Damage = 'changed daily-updater.ps1' }; Expected = 'checked,recycle' }
+                @{ Options = @{ Hour = 0; Damage = 'missing ensure-updater-task.ps1'; BadDownload = $true }; Expected = 'recycle,failed: Download rejected.' }
+                @{ Options = @{ Hour = 0; TaskFails = $true }; Expected = 'recycle,failed: Scheduler unavailable.' }
+                @{ Options = @{ Hour = 12; TaskFails = $true }; Expected = 'failed: Scheduler unavailable.' }
+            ) {
+                param($Options, $Expected)
+                $directory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+                $updateRoot = Join-Path $directory 'Update'
+                New-Item -ItemType Directory -Path $updateRoot -Force | Out-Null
+                Copy-Item -LiteralPath $versionFixture -Destination (Join-Path $directory 'careai-corina-service.dll')
+                Set-Content -LiteralPath (Join-Path $updateRoot 'daily-updater.ps1') -Value '# Fixture'
+                Set-Content -LiteralPath (Join-Path $updateRoot 'ensure-updater-task.ps1') -Value @'
+if (($verified -join ',') -ne 'daily-updater.ps1,ensure-updater-task.ps1') { throw 'Unauthenticated helper load.' }
+function Ensure-CorinaUpdaterTask { if ($TaskFails) { throw 'Scheduler unavailable.' }; 'checked' }
+'@
+                # Collect output as it streams so a later failure does not hide the restart.
+                $events = & $copyModules['daily-updater.ps1'] {
+                    param($d, $v, $o)
+                    $seen = New-Object 'System.Collections.Generic.List[string]'
+                    try { Invoke-TestUpdateGate $d @{ ReleaseVersion = $v; Sequence = 4 } 4 $v @o | ForEach-Object { $seen.Add($_) } }
+                    catch { $seen.Add("failed: $_") }
+                    $seen -join ','
+                } $directory $fixtureReleaseVersion $Options
+                if ($events -cne $Expected) { throw "Expected '$Expected' but got '$events'." }
             }
         }
 
