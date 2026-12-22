@@ -26,11 +26,12 @@ network, registry, service-control and child-process operations. Permit only the
 behaviour below for the approved wrapper/static scripts. A higher-priority deny
 can still override a lower computer/group allow rule.
 
-ThreatLocker approval is also separate from Windows PowerShell execution policy.
-On an `AllSigned` estate, validate the assurance-pack thumbprint and deploy the
-CARE AI signing certificate through the clinic's normal Trusted Publishers/GPO
-process so the non-interactive SYSTEM updater can run without a trust prompt. Do
-not work around either control with `ExecutionPolicy Bypass`.
+The scheduled task uses `-ExecutionPolicy Bypass` only for its own PowerShell
+process. Scope approval to the exact task action, which checks the installed
+updater's signature and pinned publisher before invoking it. Group Policy and
+ThreatLocker still apply. Where Group Policy enforces `AllSigned`, validate
+the assurance-pack thumbprint and deploy the CARE AI signing certificate through
+the clinic's Trusted Publishers process to avoid an interactive prompt.
 
 ## Production inventory
 
@@ -42,7 +43,7 @@ not work around either control with `ExecutionPolicy Bypass`.
 | Static scripts | `C:\Program Files\CorinaService[\<instance>]\Update\{daily-updater.ps1,ensure-updater-task.ps1,uninstall.ps1}` |
 | Update state | `C:\ProgramData\CareAI\CorinaService\{default|<instance>}\{Staging,Backup,Logs}` |
 | Registry | `HKLM\SOFTWARE\CareAI\CorinaService[\<instance>]` and the service's SCM key |
-| Task host | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` with `-NoLogo -NoProfile -NonInteractive`; no bypass |
+| Task host | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` with `-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command` and the verified updater preflight |
 | Native children | `sc.exe` and `robocopy.exe` during install/update; the verified service executable via SCM |
 
 Staging uses the separately constrained `CorinaService-Staging`,
@@ -75,7 +76,9 @@ Do not broadly allow any of the following:
 
 - `powershell.exe` or all signed/unsigned PowerShell scripts
 - `%TEMP%\*.ps1`, `C:\Scripts\*` or user-writable script locations
-- `ExecutionPolicy Bypass`, encoded commands or `Invoke-Expression`
+- `ExecutionPolicy Bypass`, except for the exact scheduled task action in the
+  inventory above and a manual launch of the hash-verified approved wrapper
+- encoded commands or `Invoke-Expression`
 - all GitHub/raw/CDN content regardless of process and artifact verification
 - Defender exclusions or unrestricted child-process/service creation
 - the CARE AI certificate at arbitrary writable paths

@@ -850,7 +850,7 @@ try {
         $legacyTaskNames += $script:CorinaTaskBaseName
         $legacyShimPaths += "C:\Scripts\$($script:CorinaLegacyShimBaseName).ps1"
     }
-    Ensure-CorinaUpdaterTask -Instance $corinaRegistryInstance -TaskName $taskName -UpdateRoot $updateDir -RegistryPath $regPath -LegacyTaskNames $legacyTaskNames -LegacyShimPaths $legacyShimPaths
+    Ensure-CorinaUpdaterTask -Instance $corinaRegistryInstance -TaskName $taskName -UpdateRoot $updateDir -RegistryPath $regPath -StateRoot $stateRoot -LegacyTaskNames $legacyTaskNames -LegacyShimPaths $legacyShimPaths
 
     Write-Host "SUCCESS: Corina Service v$($manifest.ReleaseVersion) installed and the secure updater task is configured."
 

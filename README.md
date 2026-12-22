@@ -34,10 +34,10 @@ invalidates it.
 6. The service package is inspected before extraction: rooted/traversal/ADS paths,
    duplicate case-insensitive paths, symbolic links, more than 20,000 entries and
    more than 4 GiB uncompressed data are rejected.
-7. The installed task runs as SYSTEM, but its action first checks the installed
-   updater signature, thumbprint, code-signing EKU and CARE AI publisher identity.
-   Only then does it invoke `daily-updater.ps1`. There is no execution-policy
-   bypass and no downloaded/generated shim.
+7. Each SYSTEM task run starts a fresh Windows PowerShell process with
+   `-ExecutionPolicy Bypass`. Its inline command checks the installed updater's
+   Authenticode signature, pinned thumbprint, code-signing EKU and CARE AI
+   publisher identity before invoking `daily-updater.ps1` in that process.
 8. The updater uses the signed `releases/latest/download/corina-<channel>.ps1`
    pointer only for discovery. Registry state enforces a monotonic sequence and
    release version. It verifies all assets before stopping the service, mirrors
@@ -47,6 +47,41 @@ invalidates it.
 TLS protects transport. The signed manifest, hashes, signatures and pinned
 publisher/thumbprints provide the artifact trust boundary; a GitHub release or
 account change without a trusted signing key cannot introduce executable bytes.
+
+## PowerShell execution policy
+
+The override expires when PowerShell exits. No script writes `CurrentUser`
+or `LocalMachine` policy. Group Policy still applies. For a manual launch on a
+restricted machine, verify the approved clinic wrapper's hash first, then run
+it from an elevated shell with the override before `-File`.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Path\To\Approved-Corina-Install.ps1"
+```
+
+Existing tasks pick up the new action when a signed install or upgrade refreshes
+the task. If local policy blocks the old task, run the verified installer manually.
+
+## Checking scheduled updates
+
+Install and upgrade verify the saved task after writing it. An already-current
+updater checks the signed scripts, SYSTEM account, exact PowerShell command,
+100-minute limit, catch-up and single-instance settings, and seven active daily
+triggers with no expiry, delay, repetition or time limit of their own. It repairs a missing or stale task, leaves a healthy one
+alone and reports a disabled task for administrator review. If these checks fail,
+the midnight service restart still runs and the updater then reports the failure.
+
+Once running, the updater restores a missing or changed `ensure-updater-task.ps1`
+from the signed release without stopping the service. It can also replace a
+`daily-updater.ps1` that is still validly signed but differs from the release. It
+cannot recover a `daily-updater.ps1` that is missing or fails signature checks,
+because the task preflight refuses to start it. Run an independently verified
+updater or installer in that case.
+
+Check `Logs\update.log` under the instance state directory for preflight failures.
+A manual run also reports the last task result when available. If Task Scheduler
+cannot start PowerShell, check its History and Last Run Result directly. A task
+that cannot launch needs a manual run of the verified updater or installer.
 
 ## Manifest schema (version 1)
 
