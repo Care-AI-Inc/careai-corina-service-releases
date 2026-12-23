@@ -67,9 +67,31 @@ the task. If local policy blocks the old task, run the verified installer manual
 Install and upgrade verify the saved task after writing it. An already-current
 updater checks the signed scripts, SYSTEM account, exact PowerShell command,
 100-minute limit, catch-up and single-instance settings, and seven active daily
-triggers with no expiry, delay, repetition or time limit of their own. It repairs a missing or stale task, leaves a healthy one
-alone and reports a disabled task for administrator review. If these checks fail,
-the midnight service restart still runs and the updater then reports the failure.
+triggers with no expiry, delay, repetition or time limit of their own. It leaves
+a healthy task alone and reports an administrator pause on a routine check.
+
+Before repairing a stale task or creating a missing one, the helper checks
+the caller's Windows identity, elevated administrator or SYSTEM role and the
+task or parent folder's write permissions. Task Scheduler enforces the final
+decision. Only a missing task result permits creation. A denied lookup never
+causes a replacement.
+
+If a scheduler operation fails after a service upgrade passes its health
+checks, the helper warns and keeps the new service running. It skips legacy
+cleanup if the replacement task is unverified. This also applies when the
+v1.5.6 or v1.5.7 updater calls the new signed helper. Older versions may log
+a warning at INFO level followed by an update success line. Check for
+`Automatic updates are unverified` before assuming the task is working.
+A fresh install treats access denial as a warning and other task failures
+as installation errors. Signature, file integrity and service health checks
+remain required.
+
+On an already-current release, failure to verify or repair the task records
+a FAIL entry in `update.log` and returns a failure after the midnight restart
+if one is due. Unreadable task history alone only produces a warning.
+Check the account and operation in the log and review Task Scheduler and
+security events. A task that no longer starts cannot repair itself. After IT
+resolves the issue, run the verified installer or updater manually.
 
 Once running, the updater restores a missing or changed `ensure-updater-task.ps1`
 from the signed release without stopping the service. It can also replace a
@@ -80,8 +102,7 @@ updater or installer in that case.
 
 Check `Logs\update.log` under the instance state directory for preflight failures.
 A manual run also reports the last task result when available. If Task Scheduler
-cannot start PowerShell, check its History and Last Run Result directly. A task
-that cannot launch needs a manual run of the verified updater or installer.
+cannot start PowerShell, check its History and Last Run Result directly.
 
 ## Manifest schema (version 1)
 

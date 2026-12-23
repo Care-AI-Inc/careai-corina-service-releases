@@ -327,13 +327,51 @@ Describe 'Corina scheduled updater process' {
         $repoRoot = Split-Path -Parent $PSScriptRoot
 
         function Invoke-CorinaTaskCheck {
-            param([string]$Instance, $Existing, [switch]$RejectChange, [string]$StateRoot, [int]$LastResult = 0, [switch]$LegacyCaller)
+            param([string]$Instance, $Existing, [switch]$RejectChange, [string]$StateRoot, [int]$LastResult = 0, [switch]$LegacyCaller, [switch]$Routine, [switch]$Fresh,
+                [string]$Failure, [string]$Role = 'SYSTEM', [string]$Descriptor = 'D:(A;;FA;;;SY)', [switch]$Force)
             . (Join-Path $repoRoot 'ensure-updater-task.ps1')
 
+            # Prevent an implicit ScheduledTasks import from replacing local test functions.
+            $PSModuleAutoLoadingPreference = 'None'
             # Keep scheduler state local to this invocation, including simulated read-back failures.
-            $capture = @{ Task = $Existing; Reads = 0; Creates = 0; Updates = 0; Messages = @() }
+            $capture = @{ Task = $Existing; Reads = 0; Creates = 0; Updates = 0; Messages = @()
+                Checks = @(); Levels = @(); Removes = 0; LegacyReads = 0 }
+            function Get-CorinaTaskCaller {
+                $principal = New-Object PSObject
+                $principal | Add-Member -MemberType ScriptMethod -Name IsInRole -Value {
+                    param($Sid)
+                    return $Sid.Value -eq 'S-1-5-32-544'
+                }
+                return @{
+                    Name = 'TestAccount'; Role = $Role
+                    Sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18'); Principal = $principal
+                }
+            }
+            function Get-CorinaSchedulerRoot {
+                if ($Failure -eq 'connect') { throw [Runtime.InteropServices.COMException]::new('Scheduler connection failed', 0x800706BA) }
+                $folder = New-Object PSObject
+                $folder | Add-Member -MemberType ScriptMethod -Name GetTask -Value {
+                    param($TaskName)
+                    if ($Failure -eq 'hidden') { return $this }
+                    if (-not $capture.Task) { throw [IO.FileNotFoundException]::new('Missing task') }
+                    return $this
+                }
+                $folder | Add-Member -MemberType ScriptMethod -Name GetSecurityDescriptor -Value {
+                    param($Flags)
+                    if ($Flags -ne 4) { throw 'Expected DACL only.' }
+                    $capture.Checks += $(if ($capture.Task) { 'task' } else { 'folder' })
+                    if ($Failure -eq 'descriptor') { throw [UnauthorizedAccessException]::new('Descriptor unavailable') }
+                    return $Descriptor
+                }
+                return $folder
+            }
+            function Unregister-ScheduledTask {
+                $capture.Removes++
+                throw 'Unexpected task deletion.'
+            }
             function New-ScheduledTaskAction {
                 param($Execute, $Argument)
+                if ($Failure -eq 'definition') { throw [UnauthorizedAccessException]::new('Cannot prepare task.') }
                 [pscustomobject]@{ Execute = $Execute; Arguments = $Argument }
             }
             function New-ScheduledTaskPrincipal {
@@ -358,11 +396,28 @@ Describe 'Corina scheduled updater process' {
             }
             function Get-ScheduledTask {
                 param($TaskName, $TaskPath)
+                if ($TaskName -eq 'CorinaOld') {
+                    $capture.LegacyReads++
+                    throw [UnauthorizedAccessException]::new('Legacy task inaccessible')
+                }
                 if ($TaskName -ne 'CorinaTest' -or $TaskPath -ne '\') { throw 'Unexpected task lookup.' }
                 $capture.Reads++
+                if ($Failure -eq 'read' -or ($Failure -eq 'readback' -and $capture.Reads -gt 1)) {
+                    throw [UnauthorizedAccessException]::new('Cannot read task')
+                }
+                if ($Failure -eq 'lookup missing' -or ($Failure -eq 'vanished' -and $capture.Reads -gt 1)) {
+                    throw [IO.FileNotFoundException]::new('Task missing.')
+                }
+                if ($Failure -eq 'unavailable') { throw 'Scheduler unavailable.' }
+                if (-not $capture.Task -and $capture.Reads -eq 1) {
+                    Write-Error -Message 'No matching object.' -ErrorId CmdletizationQuery_NotFound -Category ObjectNotFound -ErrorAction Stop
+                }
                 return $capture.Task
             }
-            function Get-ScheduledTaskInfo { [pscustomobject]@{ LastTaskResult = $LastResult; LastRunTime = [datetime]'2026-12-01' } }
+            function Get-ScheduledTaskInfo {
+                if ($Failure -eq 'history') { throw [UnauthorizedAccessException]::new('History unavailable.') }
+                [pscustomobject]@{ LastTaskResult = $LastResult; LastRunTime = [datetime]'2026-12-01' }
+            }
             function Save-TestTask {
                 param($Action, $Trigger, $Principal, $Settings)
                 if ($RejectChange) { return }
@@ -373,17 +428,39 @@ Describe 'Corina scheduled updater process' {
             function Register-ScheduledTask {
                 param($Action, $Trigger, $Principal, $Settings)
                 $capture.Creates++
+                if ($Failure -eq 'exists') { throw [ComponentModel.Win32Exception]::new(183) }
+                if ($Failure -eq 'create') { throw [ComponentModel.Win32Exception]::new(5) }
+                if ($Failure -eq 'bad definition') { throw 'Invalid definition.' }
                 Save-TestTask $Action $Trigger $Principal $Settings
             }
             function Set-ScheduledTask {
                 param($Action, $Trigger, $Principal, $Settings)
                 $capture.Updates++
+                if ($Failure -eq 'update missing') { throw [ComponentModel.Win32Exception]::new(2) }
+                if ($Failure -eq 'update') {
+                    Write-Error -Message 'Denied by scheduler' -ErrorId 'HRESULT 0x80070005' -ErrorAction Stop
+                }
                 Save-TestTask $Action $Trigger $Principal $Settings
             }
-            $stateOptions = @{}
-            if (-not $LegacyCaller) { $stateOptions.StateRoot = $StateRoot }
+            foreach ($command in 'Get-ScheduledTask','Register-ScheduledTask','Set-ScheduledTask','Unregister-ScheduledTask') {
+                $resolved = Get-Command $command -ErrorAction Stop
+                if ($resolved.CommandType -ne 'Function' -or $resolved.ModuleName -eq 'ScheduledTasks') {
+                    throw "Refusing to run a real scheduler command: $command"
+                }
+            }
+            $stateOptions = @{ ForceRecreate = $Force; LegacyTaskNames = @() }
+            if ($LegacyCaller) {
+                # v1.5.6 passes no StateRoot or PreserveDisabled and always logs INFO.
+                $logger = { param($Message) $capture.Messages += $Message }
+            } else {
+                $stateOptions.StateRoot = $StateRoot
+                $stateOptions.RoutineCheck = $Routine
+                $stateOptions.FreshInstall = $Fresh
+                $logger = { param($Message, $Level) $capture.Messages += $Message; $capture.Levels += $Level }
+            }
+            if ($Failure -eq 'legacy') { $stateOptions.LegacyTaskNames = @('CorinaOld') }
             Ensure-CorinaUpdaterTask -TaskName CorinaTest -UpdateRoot $repoRoot -RegistryPath $repoRoot -Instance $Instance `
-                @stateOptions -PreserveDisabled -Log { param($Message) $capture.Messages += $Message }
+                @stateOptions -Log $logger
             return $capture
         }
     }
@@ -396,7 +473,118 @@ Describe 'Corina scheduled updater process' {
         # Task Scheduler returns an empty repetition object for a saved trigger that does not repeat.
         foreach ($trigger in $first.Task.Triggers) { $trigger.Repetition = [pscustomobject]@{ Interval = $null; Duration = $null } }
         $again = Invoke-CorinaTaskCheck -Existing $first.Task
-        if ($again.Reads -ne 1 -or $again.Creates -or $again.Updates) { throw 'Rewrote a healthy task.' }
+        if ($again.Reads -ne 1 -or $again.Creates -or $again.Updates -or $again.Checks.Count) { throw 'Rewrote a healthy task.' }
+    }
+
+    It 'defers a denied task without claiming verification or throwing into the service rollback path' -TestCases @(
+        @{ Failure = 'read'; Operation = 'read task'; Writes = 0 }
+        @{ Failure = 'hidden'; Operation = 'check folder create permissions'; Writes = 0 }
+        @{ Failure = 'definition'; Operation = 'prepare task definition'; Writes = 0 }
+        @{ Failure = 'descriptor'; Operation = 'check folder create permissions'; Writes = 0 }
+        @{ Failure = 'create'; Operation = 'create task'; Writes = 1 }
+        @{ Failure = 'readback'; Operation = 'read back task'; Writes = 1 }
+    ) {
+        param($Failure, $Operation, $Writes)
+        $result = Invoke-CorinaTaskCheck -Failure $Failure
+        if ($result.Creates -ne $Writes -or $result.Updates -or $result.Removes -or $result.Levels[-1] -ne 'WARN' -or
+            $result.Messages[-1] -notmatch $Operation -or $result.Messages[-1] -notmatch 'unverified' -or
+            $result.Messages -match 'Verified scheduled task') { throw "Incorrect handling of $Failure." }
+        if ($Failure -eq 'read' -and $result.Checks.Count) { throw 'Denied lookup was mistaken for a missing task.' }
+    }
+
+    It 'keeps the prior task and warns old and new callers when a permitted refresh is denied' -TestCases @(
+        @{ Legacy = $true }
+        @{ Legacy = $false }
+    ) {
+        param($Legacy)
+        $task = (Invoke-CorinaTaskCheck).Task
+        $task.Actions[0].Arguments = 'previous signed command'
+        $result = Invoke-CorinaTaskCheck -Existing $task -LegacyCaller:$Legacy -Failure update
+        if ($result.Updates -ne 1 -or $result.Creates -or $result.Removes -or $result.Reads -ne 1 -or
+            $result.Task.Actions[0].Arguments -ne 'previous signed command' -or $result.Checks[0] -ne 'task' -or
+            $result.Messages[-1] -notmatch 'WARNING:.*access denied.*update task.*TestAccount.*role=SYSTEM.*task account=SYSTEM' -or
+            $result.Messages -match 'Verified scheduled task') { throw 'A denied refresh must defer repair without replacing the task.' }
+    }
+
+    It 'checks the caller and scheduler write rights before changing a task' -TestCases @(
+        @{ Role = 'Standard'; Descriptor = 'D:(A;;FA;;;SY)'; Expected = 0 }
+        @{ Role = 'SYSTEM'; Descriptor = 'D:(D;;FW;;;SY)(A;;FA;;;BA)'; Expected = 0 }
+        @{ Role = 'Administrator'; Descriptor = 'D:(A;;FR;;;BA)'; Expected = 0 }
+        @{ Role = 'Administrator'; Descriptor = 'D:(A;OIIO;FA;;;BA)'; Expected = 0 }
+        @{ Role = 'Administrator'; Descriptor = 'D:(A;;FW;;;BA)'; Expected = 1 }
+        @{ Role = 'SYSTEM'; Descriptor = 'D:(A;;GA;;;SY)'; Expected = 1 }
+    ) {
+        param($Role, $Descriptor, $Expected)
+        $result = Invoke-CorinaTaskCheck -Role $Role -Descriptor $Descriptor
+        if ($result.Creates -ne $Expected -or $result.Updates) { throw "Unexpected write for $Role on $Descriptor." }
+        if (-not $Expected -and $result.Levels[-1] -ne 'WARN') { throw 'Missing warning for denied permission.' }
+        if ($Role -ne 'Standard' -and $result.Checks[0] -ne 'folder') { throw 'Missing folder permission check.' }
+    }
+
+    It 'continues to check and repair the task when its history is unreadable' -TestCases @(
+        @{ Stale = $false }
+        @{ Stale = $true }
+    ) {
+        param($Stale)
+        $task = (Invoke-CorinaTaskCheck).Task
+        if ($Stale) { $task.Actions[0].Arguments = 'old' }
+        $result = Invoke-CorinaTaskCheck -Existing $task -Failure history -Routine
+        if ($result.Creates -or $result.Updates -ne [int]$Stale -or $result.Levels[0] -ne 'WARN' -or
+            $result.Messages[0] -notmatch 'History unavailable' -or $result.Messages[-1] -notmatch 'Verified scheduled task') {
+            throw 'An unreadable task history blocked verification or repair.'
+        }
+    }
+
+    It 'never removes a task before a denied repair or cleans up its fallback' {
+        $task = (Invoke-CorinaTaskCheck).Task
+        $result = Invoke-CorinaTaskCheck -Existing $task -Force -Descriptor 'D:(D;;FA;;;SY)' -Failure legacy
+        if ($result.Creates -or $result.Updates -or $result.Removes -or $result.LegacyReads -or
+            $result.Messages[-1] -notmatch 'check task write permissions') { throw 'Task or fallback changed on denied access.' }
+    }
+
+    It 'does not roll back a verified task when access to a legacy task is denied' {
+        $result = Invoke-CorinaTaskCheck -Failure legacy
+        if ($result.LegacyReads -ne 1 -or $result.Removes -or $result.Messages[-1] -notmatch 'Legacy cleanup incomplete') {
+            throw 'Missing legacy task warning.'
+        }
+    }
+
+    It 'warns both upgrade callers but fails routine checks on scheduler errors' -TestCases @(
+        @{ Failure = 'unavailable'; Operation = 'read task' }
+        @{ Failure = 'lookup missing'; Operation = 'read task' }
+        @{ Failure = 'read'; Operation = 'read task' }
+        @{ Failure = 'connect'; Operation = 'check folder create permissions' }
+        @{ Failure = 'exists'; Operation = 'create task' }
+        @{ Failure = 'bad definition'; Operation = 'create task' }
+        @{ Failure = 'update missing'; Operation = 'update task' }
+        @{ Failure = 'update'; Operation = 'update task' }
+        @{ Failure = 'vanished'; Operation = 'read back task' }
+        @{ Failure = 'readback'; Operation = 'read back task' }
+    ) {
+        param($Failure, $Operation)
+        $options = @{ Failure = $Failure }
+        if ($Operation -eq 'update task') {
+            $options.Existing = (Invoke-CorinaTaskCheck).Task
+            $options.Existing.Actions[0].Arguments = 'old'
+        }
+        foreach ($legacy in @($true, $false)) {
+            $result = Invoke-CorinaTaskCheck @options -LegacyCaller:$legacy
+            if ($result.Messages[-1] -notmatch "WARNING:.*$Operation.*unverified" -or
+                $result.Messages -match 'Verified scheduled task' -or $result.Removes -or
+                (-not $legacy -and $result.Levels[-1] -ne 'WARN')) { throw "Incorrect upgrade result for $Failure." }
+            if ($Operation -eq 'read task' -and ($result.Creates -or $result.Updates)) { throw 'Ambiguous lookup triggered a write.' }
+        }
+        $message = ''
+        try { Invoke-CorinaTaskCheck @options -Routine } catch { $message = $_.Exception.Message }
+        if ($message -notmatch "$Operation.*unverified") { throw "Routine check did not report $Failure. $message" }
+    }
+
+    It 'keeps a fresh install strict for unexpected scheduler failures' {
+        $message = ''
+        try { Invoke-CorinaTaskCheck -Fresh -Failure unavailable } catch { $message = $_.Exception.Message }
+        if ($message -ne 'Scheduler unavailable.') { throw 'Missing fresh install failure.' }
+        $denied = Invoke-CorinaTaskCheck -Fresh -Failure create
+        if ($denied.Messages[-1] -notmatch 'access denied.*unverified') { throw 'Missing fresh install access warning.' }
     }
 
     It 'saves daily triggers as local wall time so daylight saving cannot shift them' {
@@ -448,13 +636,15 @@ Describe 'Corina scheduled updater process' {
     It 'warns about a disabled task without undoing an administrator pause on a routine check' {
         $task = (Invoke-CorinaTaskCheck).Task
         $task.State = 'Disabled'
-        $result = Invoke-CorinaTaskCheck -Existing $task
+        $result = Invoke-CorinaTaskCheck -Existing $task -Routine
         if ($result.Creates -or $result.Updates -or $result.Messages[0] -notmatch 'is disabled') { throw 'Disabled task was not respected.' }
     }
 
     It 'rejects a scheduler write that did not take effect' {
         $message = ''
-        try { Invoke-CorinaTaskCheck -RejectChange }
+        $upgrade = Invoke-CorinaTaskCheck -RejectChange
+        if ($upgrade.Messages[-1] -notmatch 'WARNING:.*failed verification') { throw 'Missing read-back warning.' }
+        try { Invoke-CorinaTaskCheck -RejectChange -Routine }
         catch { $message = $_.Exception.Message }
         if ($message -notmatch 'failed verification') { throw "Unexpected read-back result: $message" }
     }
@@ -966,7 +1156,11 @@ Describe 'Corina deployment copy and repair' {
                 $definitions += @'
 function Invoke-TestUpdateGate {
     param($installDir, $manifest, $minimumSequence, $installedVersionText, $Hour = 12, $Damage, [switch]$BadDownload, [switch]$TaskFails)
-    function Write-CorinaLog {}
+    function Write-CorinaLog {
+        param($Message, $Level)
+        if ($Level -eq 'FAIL' -and $Message -match 'Updater script or task check failed') { 'FAIL' }
+        if ($TaskFails -and $Message -match 'Already on authenticated release') { 'false success' }
+    }
     function Get-Date { [pscustomobject]@{ Hour = $Hour } }
     function Restart-CorinaServiceForHygiene { param($Name) 'recycle' }
     function Assert-CorinaSignedFile { param($Path) $verified.Add((Split-Path -Leaf $Path)) }
@@ -1098,9 +1292,9 @@ function Ensure-CorinaUpdaterTask { 'checked' }
                 @{ Options = @{ Hour = 12; Damage = 'changed ensure-updater-task.ps1' }; Expected = 'checked' }
                 @{ Options = @{ Hour = 12; Damage = 'missing ensure-updater-task.ps1' }; Expected = 'checked' }
                 @{ Options = @{ Hour = 0; Damage = 'changed daily-updater.ps1' }; Expected = 'checked,recycle' }
-                @{ Options = @{ Hour = 0; Damage = 'missing ensure-updater-task.ps1'; BadDownload = $true }; Expected = 'recycle,failed: Download rejected.' }
-                @{ Options = @{ Hour = 0; TaskFails = $true }; Expected = 'recycle,failed: Scheduler unavailable.' }
-                @{ Options = @{ Hour = 12; TaskFails = $true }; Expected = 'failed: Scheduler unavailable.' }
+                @{ Options = @{ Hour = 0; Damage = 'missing ensure-updater-task.ps1'; BadDownload = $true }; Expected = 'FAIL,recycle,failed: Download rejected.' }
+                @{ Options = @{ Hour = 0; TaskFails = $true }; Expected = 'FAIL,recycle,failed: Scheduler unavailable.' }
+                @{ Options = @{ Hour = 12; TaskFails = $true }; Expected = 'FAIL,failed: Scheduler unavailable.' }
             ) {
                 param($Options, $Expected)
                 $directory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
@@ -1110,7 +1304,12 @@ function Ensure-CorinaUpdaterTask { 'checked' }
                 Set-Content -LiteralPath (Join-Path $updateRoot 'daily-updater.ps1') -Value '# Fixture'
                 Set-Content -LiteralPath (Join-Path $updateRoot 'ensure-updater-task.ps1') -Value @'
 if (($verified -join ',') -ne 'daily-updater.ps1,ensure-updater-task.ps1') { throw 'Unauthenticated helper load.' }
-function Ensure-CorinaUpdaterTask { if ($TaskFails) { throw 'Scheduler unavailable.' }; 'checked' }
+function Ensure-CorinaUpdaterTask {
+    param([switch]$RoutineCheck)
+    if (-not $RoutineCheck) { throw 'Routine mode missing.' }
+    if ($TaskFails) { throw 'Scheduler unavailable.' }
+    'checked'
+}
 '@
                 # Collect output as it streams so a later failure does not hide the restart.
                 $events = & $copyModules['daily-updater.ps1'] {
