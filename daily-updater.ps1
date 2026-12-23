@@ -737,13 +737,15 @@ try {
                 . (Join-Path $updateDir 'ensure-updater-task.ps1')
                 $logCallback = { param($Message, $Level = 'INFO') Write-CorinaLog $Message $Level }
                 Ensure-CorinaUpdaterTask -Instance $corinaRegistryInstance -TaskName $taskName -UpdateRoot $updateDir `
-                    -RegistryPath $regPath -StateRoot $stateRoot -PreserveDisabled -Log $logCallback
+                    -RegistryPath $regPath -StateRoot $stateRoot -RoutineCheck -Log $logCallback
             } catch {
                 # Report this after the midnight restart, which does not depend on the task.
                 $taskCheckFailure = $_
                 Write-CorinaLog "Updater script or task check failed: $taskCheckFailure" FAIL
             }
-            Write-CorinaLog "Already on authenticated release v$installedVersionText; service DLL version matches." OK
+            if (-not $taskCheckFailure) {
+                Write-CorinaLog "Already on authenticated release v$installedVersionText; service DLL version matches." OK
+            }
             # StartWhenAvailable can fire hours later, so limit routine restarts
             # to the local midnight window to avoid interrupting clinic sessions.
             if ((Get-Date).Hour -eq 0) {
@@ -846,7 +848,7 @@ try {
     New-ItemProperty -Path $regPath -Name AcceptedManifestSequence -PropertyType QWord -Value ([UInt64]$manifest.Sequence) -Force | Out-Null
     New-ItemProperty -Path $regPath -Name InstalledReleaseVersion -PropertyType String -Value ([string]$manifest.ReleaseVersion) -Force | Out-Null
     New-ItemProperty -Path $regPath -Name AcceptedManifestSha256 -PropertyType String -Value (Get-CorinaSha256 -Path $manifestPath) -Force | Out-Null
-    Write-CorinaLog "Update to v$($manifest.ReleaseVersion) completed and passed health checks." OK
+    Write-CorinaLog "Service v$($manifest.ReleaseVersion) deployed and passed service health checks." OK
 
 }
 catch {
